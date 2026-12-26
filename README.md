@@ -4,6 +4,15 @@
 
 Self-hosted **[OpenRemote](https://github.com/openremote/core)** (100 % Open-Source-IoT-Plattform, AGPLv3) als **Proxmox-LXC**: ein One-Click-Installer für den offiziellen Docker-Compose-Stack mit **Proxy (HTTPS + MQTT), PostgreSQL, Keycloak und Manager**. Geräte per MQTT, Modbus, KNX, HTTP, SNMP & Co. anbinden, Assets modellieren, Regeln (When-Then / Flow / Groovy) bauen, Insights-Dashboards erstellen – ohne Cloud-Zwang.
 
+![Vorschaubild der OpenRemote Manager-Web-UI](docs/preview.png)
+
+<details>
+<summary>Mobile Ansicht (390×844)</summary>
+
+![Mobile Ansicht der OpenRemote Manager-Web-UI](docs/preview-mobile.png)
+
+</details>
+
 - **Manager-UI:** `https://<CT-IP>/manager/` (HTTPS, Self-Signed-Zertifikat)
 - **Keycloak (Login/Realms/Rollen):** `https://<CT-IP>/auth/admin/`
 - **MQTT:** `mqtts://<CT-IP>:8883`
@@ -20,7 +29,8 @@ Self-hosted **[OpenRemote](https://github.com/openremote/core)** (100 % Open-Sou
 - **Ressourcen (Default):** 4 vCPU, 4096 MB RAM, 2048 MB Swap, 24 GB Disk
   - Die Compose-Limits summieren sich auf ~2,8 GB (`manager` 1 GB, `keycloak` 768 MB, `postgresql` 768 MB, `proxy` 256 MB) plus OS/Docker.
   - Für echten Produktivbetrieb mit mehreren Geräten/Regeln: **6–8 GB RAM**, 40–60 GB Disk.
-- **CPU:** OpenRemote ≥ 1.24 nutzt `ubi10/openjdk-21-runtime` und braucht **AVX2 (x86-64-v3)**. Auf x86_64-CPUs **ohne AVX2** (z. B. Intel Celeron J4105) erkennt der Installer das automatisch und baut den offiziellen Manager (gleiche App, gleiche ENV/Healthcheck) mit der **ubi9-Java-21-Runtime** (x86-64-Baseline) neu – der Rest des Stacks bleibt unverändert. `OR_CPU_COMPAT=0` schaltet das ab, `OR_CPU_COMPAT=1` erzwingt es. Nachteil: Der ubi9-Build ist ein lokaler Workaround, der bei jedem `--update` neu gebaut wird (~1–2 min); im Compat-Modus nicht manuell `docker compose pull` (ohne Service-Liste) ausführen.
+- **CPU:** x86_64 mit AVX2 (x86-64-v3) für den offiziellen Manager; ohne AVX2 (z. B. Celeron J4105) baut der Installer automatisch eine ubi9-kompatible Runtime – siehe [CPU-Anforderung & Kompatibilitätsmodus](#cpu-anforderung--kompatibilitätsmodus-ohne-avx2).
+- **Disk-Verbrauch nach Installation:** ca. 8 GB (OS + Docker + Images, davon PostgreSQL ~3,4 GB, Manager ~1,1 GB, Keycloak ~0,8 GB) → bei 24 GB Disk bleiben ~15 GB für Daten/Backups.
 - **LXC statt VM:** OpenRemote braucht kein eigenes Kernel-Modul/GPU; Docker CE läuft im unprivilegierten LXC mit `nesting=1,keyctl=1`. Nur **Bluetooth Mesh** (Bluez/DBus) ist ein VM-Fall.
 - Kein Community-Script vorhanden (Stand 26.12.2026: `community-scripts/ProxmoxVE` hat kein OpenRemote-Script).
 
@@ -112,6 +122,22 @@ Der Installer reicht USB-Serial-Geräte in den LXC und in den `manager`-Containe
 - Der Container bekommt das Gerät mit Modus `0666` (nur innerhalb des isolierten LXC); privilegiert ist nicht nötig.
 - `/dev/ttyACM0`/`/dev/ttyUSB0` können sich bei mehreren Adaptern nach Reboot/Umstecken ändern – Geräte fest eingesteckt lassen oder Pfad prüfen und per `--update --usb` korrigieren.
 
+## CPU-Anforderung & Kompatibilitätsmodus (ohne AVX2)
+
+OpenRemote **≥ 1.24** baut den Manager auf `registry.access.redhat.com/ubi10/openjdk-21-runtime` und braucht damit **AVX2 (x86-64-v3)** (Upstream-Issue [#3182](https://github.com/openremote/core/issues/3182); Ursache ist der Wechsel auf ubi10 in 1.24.0). Auf x86_64-CPUs **ohne AVX2** – z. B. Intel Celeron J4105 (Gemini Lake), ältere Xeons – startet das offizielle Manager-Image sonst mit `Fatal glibc error: CPU does not support x86-64-v3` in einer Restart-Schleife (Keycloak/PostgreSQL/Proxy laufen dort normal).
+
+Der Installer erkennt das automatisch (`uname -m == x86_64` und kein `avx2` in `/proc/cpuinfo`) und aktiviert den **CPU-Kompatibilitätsmodus**:
+
+1. `docker pull openremote/manager:<tag>` (offizielles Manager-Image, z. B. `latest` = 1.36.0) und als Staging-Tag sichern.
+2. Upstream `manager/Dockerfile` laden (Tag-spezifisch bzw. `main`, Fallback jsDelivr).
+3. Dockerfile transformieren: `FROM` → `registry.access.redhat.com/ubi9/openjdk-21-runtime:latest` (Java 21, x86-64-Baseline); die `ADD`-/`COPY`-Zeilen für `/opt/app/lib`, `/opt/opentelemetry`, `/opt/web`, `/opt/map`, `/entrypoint.sh`, `/heapdump-rename.sh` werden zu `COPY --from=<staging>` (App, ENV-Defaults aus dem Upstream-Dockerfile, Healthcheck und Entrypoint bleiben identisch).
+4. Lokal nach `openremote/manager:<tag>` bauen (`docker build`, ~1–2 min) und Staging-Tag entfernen. Die übrigen Services (`proxy`, `postgresql`, `keycloak`) werden normal gepullt; der Stack läuft unverändert weiter.
+
+- `OR_CPU_COMPAT=0` schaltet den Modus ab (dann bleibt nur der offizielle ubi10-Manager), `OR_CPU_COMPAT=1` erzwingt ihn (z. B. zum Testen auf AVX2-Hardware).
+- **Update:** `--update` wiederholt den Build automatisch (neuester Upstream-Stand). Im Compat-Modus **nicht** manuell `docker compose pull` ohne Service-Liste ausführen – das würde den lokalen Manager-Tag mit dem ubi10-Original überschreiben; `--update` pullt gezielt `proxy postgresql keycloak` und baut den Manager neu.
+- **Grenzen:** lokal getesteter Workaround, kein offizieller OpenRemote-Support. Ändert Upstream die Struktur des Manager-Dockerfiles grundlegend, bricht der Build mit klarer Meldung ab (dann `OR_CPU_COMPAT=0` oder Update des Installers abwarten). Auf ARM64 gibt es keinen Compat-Modus (kein AVX2-Thema).
+- Getestet auf ProxSmartHome (Celeron J4105, kein AVX2): Manager 1.36.0 (ubi9-Build) wird `healthy`, UI/Keycloak per HTTPS 200, Reboot- und Update-Test grün.
+
 ## HTTPS, Domain und Zertifikate
 
 - Standard: `--public-host` leer → `OR_HOSTNAME=<CT-IP>`, Proxy nutzt ein **Self-Signed-Zertifikat** (`https://<CT-IP>`). Browser-Warnung ist normal.
@@ -157,7 +183,22 @@ bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com
 
 ## Getestet
 
-> Wird nach dem Live-Test auf ProxSmartHome eingetragen (Datum, Commit, CT-ID, IP, Reboot/Update, UI-Check, Vorschaubild).
+**Real auf Proxmox VE 9.1.1 getestet (2026-12-26, ProxSmartHome 10.120.1.11, Celeron J4105 ohne AVX2):**
+
+- **Frischer Install** über den veröffentlichten One-Liner (`raw.githubusercontent.com/HatchetMan111/OpenRemoteServer/main/install/openremote.sh`, Commit `732c23d`) mit `-- --non-interactive` → Exit 0, Log `/root/openremote-install-2026-12-26-163043.log`
+- **CT 109 `openremote`** @ `10.120.1.248:443` (DHCP), unprivileged, `onboot: 1`, `nesting=1,keyctl=1`, 4 vCPU / 4096 MB RAM / 2048 MB Swap / 24 GB Disk auf Storage `local` (Thin-Pool `local-lvm` hatte nicht die 25-%-Reserve → `dir`-Fallback griff), Debian 13
+- **CPU-Kompatibilitätsmodus** automatisch aktiv (J4105 ohne AVX2): Manager 1.36.0 als ubi9-Build gebaut, alle 4 Container `running/healthy` (`keycloak`, `manager`, `postgresql`, `proxy`)
+- **Service/HTTP:** `systemctl is-active openremote` = `active`; `/manager/` = HTTP 200; Keycloak `openid-configuration` = HTTP 200; MQTT-Port 8883 offen
+- **Installationsdauer:** ~14 min (dominiert vom Image-Download ~4,8 GB); nach Installation 8,1 GB Disk belegt (15 GB frei)
+- **Reboot-Test:** `pct reboot 109` → nach ~90 s Service wieder `active`, `/manager/` HTTP 200, IP unverändert (`10.120.1.248`)
+- **Update-Test:** derselbe veröffentlichte One-Liner mit `-- --update` → Exit 0 (~3 min inkl. Compat-Rebuild), `.env`-SHA256 vorher/nachher identisch (`63e83622…`), Admin-Passwort unverändert, Docker-Volumes unverändert, alle Container healthy, HTTP 200
+- **Status-Test:** veröffentlichter One-Liner `-- --status` → Exit 0, Manager/Keycloak 200, alle 4 Dienste `running`
+- **UI-Check (Playwright, Chromium):** Login über Keycloak (Inputs 16 px), Manager-Karte („OpenRemote Manager - Karte“); Desktop 768/1024/1280/1440/1920 px und Mobile 320/360/375/390/414/430 px ohne horizontales Seiten-Scrolling (`documentElement.scrollWidth == innerWidth`, `scrollX == 0`); Screenshots `docs/preview.png` (1440×900) und `docs/preview-mobile.png` (390×844) aus der Live-Instanz
+- **USB-Passthrough-Mechanik:** PVE-9 `pct set 109 --dev0 path=/dev/full,mode=0666` hotplug live getestet (Device-Node im CT als `root:root`, Modus `0666`), danach `pct set 109 --delete dev0`; **echter Z-Wave-Stick/USB-RS485 nicht vorhanden** → physischer USB-Gerätetest offen (Mechanik + Compose-Override per Mock-Harness getestet)
+- **Uninstall:** im Mock-Harness getestet (`pct destroy --purge`); am Live-CT nicht ausgeführt, damit die Instanz zur Begutachtung weiterläuft (`--uninstall --yes` entfernt sie jederzeit)
+- **Mock-Harness:** 25 Case-Gruppen, 139/139 Checks grün (`bash harness/run.sh`)
+
+Hinweis: Die UI ist die offizielle OpenRemote-Manager-SPA (kein eigenes PWA/Frontend); im Browser-Log erscheint ein harmloses 404 auf `/consoleappconfig/master.json` (optionale Custom-App-Config) sowie Keycloakify-Locale-Warnungen.
 
 ## Lizenz
 
