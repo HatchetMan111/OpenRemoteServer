@@ -42,6 +42,7 @@ check_exit() { local want="$1" got="$2"; if [[ "$got" == "$want" ]]; then pass "
 check_out() { if printf '%s' "$OUT" | grep -Fq -- "$1"; then pass "Ausgabe enthält: $1"; else fail "Ausgabe fehlt: $1"; fi; }
 check_no_out() { if printf '%s' "$OUT" | grep -Fq -- "$1"; then fail "Ausgabe enthält unerwartet: $1"; else pass "Ausgabe ohne: $1"; fi; }
 check_grep() { local pat="$1" file="$2" msg="$3"; if [[ -f "$file" ]] && grep -Eq -- "$pat" "$file"; then pass "$msg"; else fail "$msg (in ${file#"$TMP"/})"; fi; }
+check_not_grep() { local pat="$1" file="$2" msg="$3"; if [[ -f "$file" ]] && grep -Eq -- "$pat" "$file"; then fail "$msg (doch gefunden in ${file#"$TMP"/})"; else pass "$msg"; fi; }
 check_contains_file() { local needle="$1" file="$2" msg="$3"; if [[ -f "$file" ]] && grep -Fq -- "$needle" "$file"; then pass "$msg"; else fail "$msg (in ${file#"$TMP"/})"; fi; }
 check_not_contains_file() { local needle="$1" file="$2" msg="$3"; if [[ -f "$file" ]] && grep -Fq -- "$needle" "$file"; then fail "$msg (doch gefunden in ${file#"$TMP"/})"; else pass "$msg"; fi; }
 check_file() { if [[ -f "$1" ]]; then pass "${2:-Datei vorhanden}"; else fail "${2:-Datei fehlt}: ${1#"$TMP"/}"; fi; }
@@ -93,7 +94,7 @@ case "$cmd" in
     echo "unprivileged: 1"
     echo "cores: ${MOCK_CT_CORES:-4}"
     echo "memory: ${MOCK_CT_MEMORY:-4096}"
-    echo "rootfs: ${MOCK_ROOTFS_STORAGE:-local}:vm-${id}-disk-0.raw,size=${MOCK_CT_DISK:-20}G"
+    echo "rootfs: ${MOCK_ROOTFS_STORAGE:-local}:vm-${id}-disk-0.raw,size=${MOCK_CT_DISK:-24}G"
     [[ -f "$STATE/devs-${id}" ]] && cat "$STATE/devs-${id}"
     exit 0 ;;
   reboot)  echo "reboot $*" >> "$STATE/reboot.log"; exit 0 ;;
@@ -250,6 +251,7 @@ export PATH="$BIN:$PATH"
 
 export MOCK_STATE="$STATE"
 export MOCK_REPO_DIR="$ROOT"
+export OR_CPU_COMPAT=0
 
 # Root-Check im Test überspringen (Harness läuft nicht als root).
 sed 's/^require_root() {$/require_root() { return 0  # MOCK/' "$SCRIPT" > "$TMP/install-under-test.sh"
@@ -285,7 +287,7 @@ check_out "local (35.1 GB frei)"
 check_out "https://10.120.5.42/manager/"
 check_contains_file "--unprivileged 1" "$STATE/ct-125-create.log" "pct create unprivileged"
 check_contains_file "--hostname openremote" "$STATE/ct-125-create.log" "pct create hostname"
-check_contains_file "--rootfs local:20" "$STATE/ct-125-create.log" "pct create rootfs auf local"
+check_contains_file "--rootfs local:24" "$STATE/ct-125-create.log" "pct create rootfs auf local"
 check_contains_file "--cores 4" "$STATE/ct-125-create.log" "pct create 4 Kerne"
 check_contains_file "--memory 4096" "$STATE/ct-125-create.log" "pct create 4096 MB RAM"
 check_contains_file "--onboot 1" "$STATE/ct-125-create.log" "pct create onboot"
@@ -294,6 +296,7 @@ check_contains_file "--features nesting=1,keyctl=1" "$STATE/ct-125-create.log" "
 check_contains_file "--onboot 1" "$STATE/set.log" "onboot explizit pct set"
 check_contains_file "PUBLIC_HOST=10.120.5.42" "$STATE/exec.log" "Inner bekommt PUBLIC_HOST"
 check_contains_file "ADMIN_PASSWORD=" "$STATE/exec.log" "Inner bekommt generiertes Admin-Passwort"
+check_contains_file "MANAGER_CPU_COMPAT=0" "$STATE/exec.log" "CPU_COMPAT=0 durchgereicht"
 if printf '%s' "$OUT" | grep -Eq '^  Login         : admin / [0-9a-f]{32}$'; then pass "Admin-Passwort (32 Hex) in Summary"; else fail "Admin-Passwort in Summary fehlt"; fi
 check_out "Update        : CTID=125 bash -c"
 check_out "raw.githubusercontent.com/HatchetMan111/OpenRemoteServer/main/install/openremote.sh"
@@ -308,7 +311,7 @@ reset_host
 run env CTID=126 CT_PASSWORD=testpass MOCK_PVESM=thin bash "$UT" --non-interactive
 check_exit 0 "$RC"
 check_out "local-lvm (Thin-Pool"
-check_contains_file "--rootfs local-lvm:20" "$STATE/ct-126-create.log" "pct create rootfs auf local-lvm"
+check_contains_file "--rootfs local-lvm:24" "$STATE/ct-126-create.log" "pct create rootfs auf local-lvm"
 
 # 4) Alles voll → Abbruch
 begin "Host: alles voll → Abbruch vor pct create"
@@ -440,6 +443,16 @@ check_contains_file "125 --dev0 path=/dev/null,mode=0666" "$STATE/set.log" "USB 
 check_contains_file "reboot 125" "$STATE/reboot.log" "Reboot nach USB-Set"
 check_contains_file "USB_MAPPINGS=/dev/null:/dev/ttyS9" "$STATE/exec.log" "USB_MAPPINGS an Inner"
 
+# 16b) CPU-Kompatibilitätsmodus (ohne AVX2)
+begin "Host: OR_CPU_COMPAT=1 → ubi9-Kompatibilitätsmodus an Inner"
+reset_host
+run env CTID=134 CT_PASSWORD=testpass OR_CPU_COMPAT=1 bash "$UT" --non-interactive
+check_exit 0 "$RC"
+check_out "CPU ohne AVX2"
+check_out "ubi9-Kompatibilitäts-Build"
+check_contains_file "MANAGER_CPU_COMPAT=1" "$STATE/exec.log" "CPU_COMPAT=1 durchgereicht"
+check_out "CPU-Modus     : x86-64-v2"
+
 # 17) Status ohne Container
 begin "Host: --status ohne Container"
 reset_host
@@ -462,6 +475,13 @@ MOCK
 cat > "$INNERBIN/docker" <<'MOCK'
 #!/usr/bin/env bash
 echo "docker $*" >> "${MOCK_STATE:?}/inner-docker.log"
+if [[ "${1:-}" == "build" ]]; then
+  prev=""
+  for a in "$@"; do
+    if [[ "$prev" == "-f" && -f "$a" ]]; then cp "$a" "${MOCK_STATE:?}/built-manager.Dockerfile"; fi
+    prev="$a"
+  done
+fi
 exit 0
 MOCK
 cat > "$INNERBIN/systemctl" <<'MOCK'
@@ -503,6 +523,8 @@ run_inner() { # <audit-dir> [extra env...]
     ADMIN_PASSWORD="${INNER_ADMIN_PASSWORD-testadminpw}" \
     TZ_VALUE="${INNER_TZ:-Europe/Berlin}" \
     USB_MAPPINGS="${INNER_USB:-}" \
+    MANAGER_CPU_COMPAT="${INNER_COMPAT:-0}" \
+    SRC_MANAGER_DOCKERFILE="${INNER_MGR_DOCKERFILE:-}" \
     HEALTH_TRIES="${INNER_TRIES:-2}" \
     HEALTH_SLEEP=0 \
     MOCK_STATE="$ist" \
@@ -530,6 +552,7 @@ check_contains_file "ExecStart=/usr/bin/docker compose -p openremote" "$I_SYS/op
 check_contains_file "up -d --remove-orphans" "$I_SYS/openremote.service" "Unit up"
 check_contains_file "docker compose -p openremote -f $I_APP/docker-compose.yml -f $I_APP/docker-compose.override.yml config -q" "$I_STATE/inner-docker.log" "compose config -q"
 check_contains_file "pull --quiet" "$I_STATE/inner-docker.log" "compose pull"
+check_not_contains_file "pull --quiet proxy" "$I_STATE/inner-docker.log" "normaler Modus pullt alle Services"
 check_contains_file "up -d --remove-orphans" "$I_STATE/inner-docker.log" "compose up"
 check_contains_file "daemon-reload" "$I_STATE/inner-systemctl.log" "systemctl daemon-reload"
 check_contains_file "enable openremote" "$I_STATE/inner-systemctl.log" "systemctl enable"
@@ -560,6 +583,47 @@ check_contains_file "zwave-data:/zwave" "$I_APP/docker-compose.override.yml" "Z-
 INNER_USB="" run_inner "$DIR"
 check_exit 0 "$RC"
 check_contains_file "- /dev/ttyACM0:/dev/ttyS0" "$I_APP/docker-compose.override.yml" "Override bei Update erhalten"
+
+# I3b) CPU-Kompatibilitätsmodus (ubi9-Manager-Build)
+begin "Inner: CPU-Compat baut Manager mit ubi9 aus offiziellem Image"
+cat > "$TMP/manager-fixture.Dockerfile" <<'FIXTURE'
+FROM registry.access.redhat.com/ubi10/openjdk-21-runtime:1.24-25
+USER root
+ARG OR_HOSTNAME=localhost
+ENV OR_HOSTNAME=${OR_HOSTNAME}
+
+RUN mkdir -p /deployment/manager/extensions
+WORKDIR /opt/app
+
+ADD lib /opt/app/lib
+ADD opentelemetry /opt/opentelemetry
+ADD web /opt/web
+ADD map /opt/map
+
+EXPOSE 8080
+HEALTHCHECK --interval=5s --timeout=60s --start-period=5s --retries=120 CMD curl --fail --silent http://localhost:8080 || exit 1
+
+COPY entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
+COPY heapdump-rename.sh /heapdump-rename.sh
+RUN chmod +x /heapdump-rename.sh
+ENTRYPOINT ["/entrypoint.sh"]
+FIXTURE
+DIR="$TMP/inner3b"
+INNER_COMPAT=1 INNER_MGR_DOCKERFILE="$TMP/manager-fixture.Dockerfile" run_inner "$DIR"
+check_exit 0 "$RC"
+check_contains_file "pull openremote/manager:latest" "$I_STATE/inner-docker.log" "Upstream-Manager gepullt"
+check_contains_file "tag openremote/manager:latest openremote/manager:cpu-compat-upstream" "$I_STATE/inner-docker.log" "Staging-Tag gesetzt"
+check_contains_file "build -t openremote/manager:latest -f" "$I_STATE/inner-docker.log" "Compat-Image gebaut"
+check_contains_file "rmi openremote/manager:cpu-compat-upstream" "$I_STATE/inner-docker.log" "Staging-Tag entfernt"
+check_contains_file "pull --quiet proxy postgresql keycloak" "$I_STATE/inner-docker.log" "nur übrige Services gepullt"
+check_not_grep 'pull --quiet$' "$I_STATE/inner-docker.log" "kein voller compose pull im Compat-Modus"
+check_contains_file "FROM registry.access.redhat.com/ubi9/openjdk-21-runtime:latest" "$I_STATE/built-manager.Dockerfile" "FROM auf ubi9 getauscht"
+check_contains_file "COPY --from=openremote/manager:cpu-compat-upstream /opt/app/lib /opt/app/lib" "$I_STATE/built-manager.Dockerfile" "App-Dateien aus offiziellem Image"
+check_contains_file "COPY --from=openremote/manager:cpu-compat-upstream /entrypoint.sh /entrypoint.sh" "$I_STATE/built-manager.Dockerfile" "Entrypoint kopiert"
+check_contains_file "ENV OR_HOSTNAME=\${OR_HOSTNAME}" "$I_STATE/built-manager.Dockerfile" "ENV-Block erhalten"
+check_not_grep '^ADD ' "$I_STATE/built-manager.Dockerfile" "keine ADD-Zeilen mehr"
+check_not_grep '^COPY (entrypoint|heapdump)' "$I_STATE/built-manager.Dockerfile" "keine lokalen COPY-Zeilen mehr"
 
 # I4) Health-Fehler
 begin "Inner: Health-Timeout → Fehler + Diagnose-Logs"

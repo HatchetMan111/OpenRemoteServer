@@ -20,6 +20,8 @@ PUBLIC_HOST="${PUBLIC_HOST:-}"
 ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"
 TZ_VALUE="${TZ_VALUE:-}"
 USB_MAPPINGS="${USB_MAPPINGS:-}"          # Leerzeichen-getrennt: /dev/host[:/dev/container]
+MANAGER_CPU_COMPAT="${MANAGER_CPU_COMPAT:-0}"  # 1 = x86_64 ohne AVX2 → Manager mit ubi9-Runtime bauen
+SRC_MANAGER_DOCKERFILE="${SRC_MANAGER_DOCKERFILE:-}"  # optional (Tests): lokale Upstream-Dockerfile
 HEALTH_TRIES="${HEALTH_TRIES:-180}"       # 180 × 2 s = 360 s Ersteinrichtung
 HEALTH_SLEEP="${HEALTH_SLEEP:-2}"
 DEFAULT_TZ="Europe/Berlin"
@@ -215,6 +217,70 @@ EOF
     fi
 }
 
+fetch_manager_dockerfile() { # ZIEL MANAGER_TAG
+    local dest="$1" tag="$2" ok=0 url
+    if [ -n "$SRC_MANAGER_DOCKERFILE" ] && [ -s "$SRC_MANAGER_DOCKERFILE" ]; then
+        cp "$SRC_MANAGER_DOCKERFILE" "$dest"
+        return 0
+    fi
+    local -a urls=()
+    if [[ "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        urls+=("https://raw.githubusercontent.com/openremote/core/${tag}/manager/Dockerfile")
+    fi
+    urls+=("https://raw.githubusercontent.com/openremote/core/main/manager/Dockerfile")
+    urls+=("https://cdn.jsdelivr.net/gh/openremote/core@main/manager/Dockerfile")
+    for url in "${urls[@]}"; do
+        if curl -fsSL --retry 2 --retry-delay 2 --connect-timeout 10 --max-time 30 \
+             -o "$dest" "$url" 2>/dev/null && [ -s "$dest" ]; then
+            ok=1
+            break
+        fi
+    done
+    [ "$ok" -eq 1 ] || die "Upstream manager/Dockerfile nicht ladbar (CPU-Kompatibilitätsmodus). Debug: pct enter <CT> && curl -fsSL https://raw.githubusercontent.com/openremote/core/main/manager/Dockerfile | head"
+}
+
+# OpenRemote manager >= 1.24 nutzt ubi10/openjdk-21-runtime und braucht AVX2
+# (x86-64-v3). Auf x86_64-CPUs ohne AVX2 (z. B. Celeron J4105) bauen wir die
+# offizielle Manager-App mit der ubi9-Java-21-Runtime (x86-64-Baseline) neu:
+# gleiche Dateien/Env/Healthcheck, nur Basis-Image getauscht.
+build_compat_manager() {
+    local manager_tag upstream staging tmpdir newdf n
+    manager_tag=$(sed -n 's/^MANAGER_VERSION=\([^[:space:]]*\).*/\1/p' "$ENV_FILE" 2>/dev/null | head -n1) || true
+    [ -n "$manager_tag" ] || manager_tag="latest"
+    upstream="openremote/manager:${manager_tag}"
+    staging="openremote/manager:cpu-compat-upstream"
+
+    info "CPU ohne AVX2 (x86-64-v3): baue CPU-kompatible Manager-Runtime (ubi9 + ${upstream})"
+    docker pull "$upstream" || die "docker pull ${upstream} fehlgeschlagen (CPU-Kompatibilitätsmodus). Debug: pct enter <CT> && docker pull ${upstream}"
+    docker tag "$upstream" "$staging" || die "docker tag ${upstream} → ${staging} fehlgeschlagen"
+
+    tmpdir="$(mktemp -d)"
+    fetch_manager_dockerfile "${tmpdir}/upstream.Dockerfile" "$manager_tag"
+    newdf="${tmpdir}/Dockerfile"
+    sed -e 's|^FROM .*|FROM registry.access.redhat.com/ubi9/openjdk-21-runtime:latest|' \
+        -e "s|^ADD lib /opt/app/lib|COPY --from=${staging} /opt/app/lib /opt/app/lib|" \
+        -e "s|^ADD opentelemetry /opt/opentelemetry|COPY --from=${staging} /opt/opentelemetry /opt/opentelemetry|" \
+        -e "s|^ADD web /opt/web|COPY --from=${staging} /opt/web /opt/web|" \
+        -e "s|^ADD map /opt/map|COPY --from=${staging} /opt/map /opt/map|" \
+        -e "s|^COPY entrypoint.sh /entrypoint.sh|COPY --from=${staging} /entrypoint.sh /entrypoint.sh|" \
+        -e "s|^COPY heapdump-rename.sh /heapdump-rename.sh|COPY --from=${staging} /heapdump-rename.sh /heapdump-rename.sh|" \
+        "${tmpdir}/upstream.Dockerfile" > "$newdf"
+
+    grep -Fq "FROM registry.access.redhat.com/ubi9/openjdk-21-runtime:latest" "$newdf" \
+        || die "Compat-Dockerfile: FROM-Zeile nicht ersetzt (Upstream-Dockerfile geändert?)"
+    if grep -Eq '^ADD |^COPY (entrypoint|heapdump)' "$newdf"; then
+        die "Compat-Dockerfile: ADD/COPY-Zeilen nicht vollständig ersetzt (Upstream-Dockerfile geändert?)"
+    fi
+    n=$(grep -cF "COPY --from=${staging}" "$newdf" || true)
+    [ "$n" -ge 4 ] || die "Compat-Dockerfile: zu wenige COPY --from-Zeilen (${n}) – Upstream-Dockerfile geändert?"
+
+    docker build -t "$upstream" -f "$newdf" "$tmpdir" \
+        || die "CPU-kompatibler Manager-Build fehlgeschlagen. Debug: pct enter <CT> && tail -n 60 /var/log/openremote-setup.log"
+    docker rmi "$staging" >/dev/null 2>&1 || true
+    rm -rf "$tmpdir"
+    ok "CPU-kompatibler Manager gebaut: ${upstream} (ubi9-Runtime, App aus dem offiziellen Image)"
+}
+
 write_unit() {
     mkdir -p "$SYSTEMD_DIR"
     cat > "${SYSTEMD_DIR}/${SERVICE_NAME}.service" <<EOF
@@ -245,14 +311,27 @@ pull_and_start() {
         || die "docker compose config meldet Fehler (Compose-Datei/.env prüfen). Debug: pct enter <CT> && cd ${APP_DIR} && docker compose config"
 
     local attempt pulled=0 started=0
-    for attempt in 1 2 3; do
-        if compose pull --quiet; then
-            pulled=1
-            break
-        fi
-        warn "docker compose pull fehlgeschlagen (Versuch ${attempt}/3)"
-        [ "$attempt" -lt 3 ] && sleep 4
-    done
+    if [ "$MANAGER_CPU_COMPAT" = "1" ]; then
+        # Manager-Image wird lokal CPU-kompatibel gebaut – nicht per compose pull überschreiben.
+        build_compat_manager
+        for attempt in 1 2 3; do
+            if compose pull --quiet proxy postgresql keycloak; then
+                pulled=1
+                break
+            fi
+            warn "docker compose pull (proxy/postgresql/keycloak) fehlgeschlagen (Versuch ${attempt}/3)"
+            [ "$attempt" -lt 3 ] && sleep 4
+        done
+    else
+        for attempt in 1 2 3; do
+            if compose pull --quiet; then
+                pulled=1
+                break
+            fi
+            warn "docker compose pull fehlgeschlagen (Versuch ${attempt}/3)"
+            [ "$attempt" -lt 3 ] && sleep 4
+        done
+    fi
     [ "$pulled" -eq 1 ] \
         || die "docker compose pull nach 3 Versuchen fehlgeschlagen. Debug: pct enter <CT> && cd ${APP_DIR} && docker compose pull"
     ok "Docker-Images geladen"
@@ -267,6 +346,10 @@ pull_and_start() {
     done
     [ "$started" -eq 1 ] \
         || die "docker compose up -d nach 3 Versuchen fehlgeschlagen. Debug: pct enter <CT> && cd ${APP_DIR} && docker compose ps -a && docker compose logs --tail 80"
+    if [ "$MANAGER_CPU_COMPAT" = "1" ]; then
+        # Alte (dangling) Manager-Images nach dem Recreate aufräumen – spart Disk.
+        docker image prune -f >/dev/null 2>&1 || true
+    fi
     ok "Container gestartet (proxy, postgresql, keycloak, manager)"
 }
 

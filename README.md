@@ -17,9 +17,10 @@ Self-hosted **[OpenRemote](https://github.com/openremote/core)** (100 % Open-Sou
 - `pct`, `pvesm`, `pveam`, `pvesh` (auf dem PVE-Host vorhanden)
 - Debian-Template (`debian-13-standard` bzw. `debian-12-standard`, passende Architektur) – wird bei Bedarf automatisch nach `local` geladen
 - Ausgehendes HTTP/HTTPS im Container (Docker Hub, GitHub, Debian-Repos)
-- **Ressourcen (Default):** 4 vCPU, 4096 MB RAM, 2048 MB Swap, 20 GB Disk
+- **Ressourcen (Default):** 4 vCPU, 4096 MB RAM, 2048 MB Swap, 24 GB Disk
   - Die Compose-Limits summieren sich auf ~2,8 GB (`manager` 1 GB, `keycloak` 768 MB, `postgresql` 768 MB, `proxy` 256 MB) plus OS/Docker.
   - Für echten Produktivbetrieb mit mehreren Geräten/Regeln: **6–8 GB RAM**, 40–60 GB Disk.
+- **CPU:** OpenRemote ≥ 1.24 nutzt `ubi10/openjdk-21-runtime` und braucht **AVX2 (x86-64-v3)**. Auf x86_64-CPUs **ohne AVX2** (z. B. Intel Celeron J4105) erkennt der Installer das automatisch und baut den offiziellen Manager (gleiche App, gleiche ENV/Healthcheck) mit der **ubi9-Java-21-Runtime** (x86-64-Baseline) neu – der Rest des Stacks bleibt unverändert. `OR_CPU_COMPAT=0` schaltet das ab, `OR_CPU_COMPAT=1` erzwingt es. Nachteil: Der ubi9-Build ist ein lokaler Workaround, der bei jedem `--update` neu gebaut wird (~1–2 min); im Compat-Modus nicht manuell `docker compose pull` (ohne Service-Liste) ausführen.
 - **LXC statt VM:** OpenRemote braucht kein eigenes Kernel-Modul/GPU; Docker CE läuft im unprivilegierten LXC mit `nesting=1,keyctl=1`. Nur **Bluetooth Mesh** (Bluez/DBus) ist ein VM-Fall.
 - Kein Community-Script vorhanden (Stand 26.12.2026: `community-scripts/ProxmoxVE` hat kein OpenRemote-Script).
 
@@ -46,7 +47,7 @@ Der Installer legt einen unprivilegierten Debian-13-LXC an (`nesting=1,keyctl=1`
 | `--cores <n>` | `4` | CPU-Kerne |
 | `--memory <mb>` | `4096` | RAM in MB (mind. 3072) |
 | `--swap <mb>` | `2048` | Swap in MB |
-| `--rootfs <gb>` | `20` | Disk in GB (mind. 12) |
+| `--rootfs <gb>` | `24` | Disk in GB (mind. 12) |
 | `--storage <name>` | automatisch | Storage für Rootfs (Thin-Pool nur mit 25 %/min. 5 GB Reserve, sonst `dir`/`lvm`) |
 | `--bridge <name>` | `vmbr0` | Netzwerk-Bridge |
 | `--ip <ip/cidr\|dhcp>` | `dhcp` | Statische IP (mit `--gateway`) |
@@ -63,7 +64,7 @@ Der Installer legt einen unprivilegierten Debian-13-LXC an (`nesting=1,keyctl=1`
 | `--non-interactive` | – | Keine Rückfragen (Env-Variablen nutzen) |
 | `--debug` | – | `bash -x`-Trace |
 
-Umgebungsvariablen: `CTID`, `CPU`, `RAM`, `SWAP`, `DISK`, `UNPRIV`, `BRIDGE`, `STATIC_IP`, `GATEWAY`, `STORAGE`, `TEMPLATE_STORAGE`, `CT_PASSWORD`, `PUBLIC_HOST`, `TZ`, `ADMIN_PASSWORD`, `USB_DEVICES`.
+Umgebungsvariablen: `CTID`, `CPU`, `RAM`, `SWAP`, `DISK`, `UNPRIV`, `BRIDGE`, `STATIC_IP`, `GATEWAY`, `STORAGE`, `TEMPLATE_STORAGE`, `CT_PASSWORD`, `PUBLIC_HOST`, `TZ`, `ADMIN_PASSWORD`, `USB_DEVICES`, `OR_CPU_COMPAT`.
 
 ### Nach dem Paste
 
@@ -148,7 +149,8 @@ bash -c "$(wget --no-cache --no-cookies -qLO - https://raw.githubusercontent.com
 - **Self-Signed-Warnung:** Browser müssen das Zertifikat akzeptieren; MQTT-Clients brauchen ggf. `--insecure` bzw. das Zertifikat.
 - **Keycloak-Zeit:** Token sind kurzlebig – Uhrzeit/NTP muss stimmen (LXC erbt Host-Zeit; `TZ` in `.env` gesetzt).
 - **DHCP:** Bei DHCP kann sich die CT-IP ändern → Login-URLs/Keycloak-Hostname brechen, bis `--update` die neue IP einträgt. Besser statische IP (`--ip`/`--gateway`) oder DHCP-Reservierung.
-- **Speicher:** Compose-Limits (~2,8 GB) + OS/Docker → unter 3 GB RAM wird es eng; 4 GB Default, 6–8 GB für Produktion.
+- **Speicher:** Compose-Limits (~2,8 GB) + OS/Docker → unter 3 GB RAM wird es eng; 4 GB Default, 6–8 GB für Produktion. Die Images brauchen entpackt ~6 GB Disk (PostgreSQL ~3,4 GB, Manager ~1,1 GB, Keycloak ~0,8 GB); 24 GB Default, 40 GB+ für Daten/Backups.
+- **CPU ohne AVX2 (x86-64-v3):** Seit OpenRemote 1.24 (ubi10-Basis) startet der offizielle Manager nur mit AVX2. Der Installer baut in dem Fall automatisch die ubi9-Variante (gleiche Manager-App/Version aus dem offiziellen Image). Das ist ein Kompatibilitäts-Workaround, kein offizieller OpenRemote-Support; Details siehe Abschnitt „CPU".
 - **Arbeitsverzeichnis für Updates:** Nicht `docker compose` manuell ohne die beiden `-f`-Dateien (`docker-compose.yml` + `docker-compose.override.yml`) und `-p openremote` aufrufen, sonst fehlt der Override.
 - **USB:** Nur Serial-Geräte; Bluetooth/DBus nicht im LXC. Wenn mehrere Adapter: `/dev/ttyACM*`/`ttyUSB*` können wandern.
 - **Bluetooth Mesh:** dafür VM nutzen (Bluez braucht DBus/Host-Zugriff).

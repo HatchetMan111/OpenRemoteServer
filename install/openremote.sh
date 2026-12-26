@@ -44,7 +44,7 @@ SERVICE_NAME="openremote"
 DEFAULT_CPU=4
 DEFAULT_RAM=4096
 DEFAULT_SWAP=2048
-DEFAULT_DISK=20
+DEFAULT_DISK=24
 DEFAULT_BRIDGE="vmbr0"
 DEFAULT_OS="debian"
 DEFAULT_OS_VERSION="13"
@@ -72,6 +72,7 @@ ADMIN_PASSWORD="${ADMIN_PASSWORD:-}"    # OpenRemote/Keycloak admin-PW (leer = g
 USB_RAW="${USB_DEVICES:-}"              # z. B. "/dev/ttyACM0:/dev/ttyS0 /dev/ttyUSB0"
 USB_MAPS=()                             # normalisiert: host:container
 USB_CHANGED=0
+CPU_COMPAT=0                            # 1 = x86_64 ohne AVX2 → ubi9-Manager-Kompatibilitäts-Build
 NON_INTERACTIVE=0
 ASSUME_YES=0
 FORCE=0
@@ -136,6 +137,10 @@ Installiert OpenRemote (offizielles Docker-Compose-Setup: proxy, postgresql,
 keycloak, manager) in einem unprivilegierten Debian-LXC mit Docker CE.
 Zugriff danach: https://<CT-IP>/manager/ (Self-Signed-Zertifikat) · MQTT 8883.
 
+CPU-Hinweis: OpenRemote >=1.24 braucht AVX2 (x86-64-v3). Auf x86_64-CPUs ohne
+AVX2 (z. B. Celeron J4105) baut der Installer automatisch eine ubi9-kompatible
+Manager-Runtime aus dem offiziellen Image (OR_CPU_COMPAT=0 schaltet das ab).
+
 Aufruf (auf dem Proxmox-Host als root):
   ${ONE_LINER}
 
@@ -171,7 +176,7 @@ Optionen:
 
 Umgebungsvariablen: CTID CPU RAM SWAP DISK UNPRIV BRIDGE STATIC_IP GATEWAY
                     STORAGE TEMPLATE_STORAGE CT_PASSWORD PUBLIC_HOST TZ
-                    ADMIN_PASSWORD USB_DEVICES
+                    ADMIN_PASSWORD USB_DEVICES OR_CPU_COMPAT (auto|1|0)
 EOF
 }
 
@@ -312,6 +317,22 @@ require_root() {
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
   done
   (( ${#missing[@]} == 0 )) || die "Fehlende Proxmox-Werkzeuge: ${missing[*]} – dieser Installer läuft nur auf einem Proxmox-VE-Host."
+}
+
+# OpenRemote manager >= 1.24 (ubi10) braucht AVX2/x86-64-v3. Auf x86_64-CPUs
+# ohne AVX2 (z. B. Celeron J4105) baut der Inner-Installer die Manager-Runtime
+# mit ubi9 (x86-64-Baseline) neu. OR_CPU_COMPAT=1/0 erzwingt den Modus.
+detect_cpu_compat() {
+  CPU_COMPAT=0
+  case "${OR_CPU_COMPAT:-auto}" in
+    1|true|yes|on)   CPU_COMPAT=1; return 0 ;;
+    0|false|no|off)  CPU_COMPAT=0; return 0 ;;
+  esac
+  if [ "$(uname -m 2>/dev/null || echo unknown)" = "x86_64" ]; then
+    if ! grep -qw avx2 /proc/cpuinfo 2>/dev/null; then
+      CPU_COMPAT=1
+    fi
+  fi
 }
 
 # ── Interaktion ─────────────────────────────────────────────────────────────
@@ -661,6 +682,10 @@ push_and_run_inner() { # CTID PUBLIC_HOST TZ_VALUE
     usb_str="${USB_MAPS[*]}"
   fi
 
+  if [ "$CPU_COMPAT" = "1" ]; then
+    msg_warn "CPU ohne AVX2 (x86-64-v3): OpenRemote-Manager wird als ubi9-Kompatibilitäts-Build gebaut (statt ubi10-Original)."
+  fi
+
   msg_info "Führe Installation im Container aus (Docker + OpenRemote, kann einige Minuten dauern)"
   if ! pct exec "$ctid" -- env \
       APP_DIR="$APP_DIR" \
@@ -670,6 +695,7 @@ push_and_run_inner() { # CTID PUBLIC_HOST TZ_VALUE
       ADMIN_PASSWORD="$ADMIN_PASSWORD" \
       TZ_VALUE="$tz_value" \
       USB_MAPPINGS="$usb_str" \
+      MANAGER_CPU_COMPAT="$CPU_COMPAT" \
       bash -c "set -o pipefail; bash /root/openremote-inner.sh 2>&1 | tee /var/log/openremote-setup.log" </dev/null
   then
     msg_err "Inneres Skript fehlgeschlagen – Details siehe oben."
@@ -768,6 +794,9 @@ print_summary() { # CTID IP HOST [ADMIN_PASSWORD]
   printf '  Container     : %s (%s), %s vCPU, %s MB RAM, %s Disk' "$ctid" "$APP_SLUG" "$cores_c" "$mem_m" "$disk_info"
   [ -n "$storage_info" ] && printf ' (%s)' "$storage_info"
   printf '\n'
+  if [ "$CPU_COMPAT" = "1" ]; then
+    printf '  CPU-Modus     : x86-64-v2 (ohne AVX2) → Manager als ubi9-Kompatibilitäts-Build\n'
+  fi
   if [ -n "$CT_PASSWORD" ]; then
     printf '  Root-PW (CT)  : %s (wird angezeigt – danach ändern)\n' "$CT_PASSWORD"
   fi
@@ -1020,6 +1049,7 @@ main() {
   parse_args "$@"
   if (( DEBUG )); then set -x; fi
   validate_args
+  detect_cpu_compat
   require_root
   detect_local_checkout
 
